@@ -221,26 +221,40 @@ resource "aws_scheduler_schedule" "box_scores_early" {
   }
 }
 
-# The football chains. One per league, each three jobs deep.
+# The football chains. One per league, each three jobs deep -- four for
+# ncaafb, which ends by storing ESPN's postseason scoreboard whole
+# (scoreboards/ncaafb/{year}/post-{group}.json.gz): which bowl or playoff
+# round each postseason game is, which a season pickle doesn't say. Last
+# because nothing in the chain reads it, so a failure there fails loudly and
+# holds nothing up. The intraday chains don't run it: a bowl's name doesn't
+# change when a game goes final.
 module "football" {
   source   = "./modules/chained_jobs"
   for_each = toset(local.football_leagues)
 
   chain_name = "endgame-football-${each.key}"
-  steps = [
-    {
-      name    = "daily-games-${each.key}"
-      command = ["games", each.key, var.season_year]
-    },
-    {
-      name    = "football-plays-${each.key}"
-      command = ["football_plays", each.key, var.season_year, "--refresh_hours=36"]
-    },
-    {
-      name    = "process-football-plays-${each.key}"
-      command = ["process_football_plays", each.key, var.season_year]
-    },
-  ]
+  steps = concat(
+    [
+      {
+        name    = "daily-games-${each.key}"
+        command = ["games", each.key, var.season_year]
+      },
+      {
+        name    = "football-plays-${each.key}"
+        command = ["football_plays", each.key, var.season_year, "--refresh_hours=36"]
+      },
+      {
+        name    = "process-football-plays-${each.key}"
+        command = ["process_football_plays", each.key, var.season_year]
+      },
+    ],
+    each.key == "ncaafb" ? [
+      {
+        name    = "postseason-scoreboards-${each.key}"
+        command = ["postseason_scoreboards", each.key, var.season_year]
+      },
+    ] : [],
+  )
 
   image              = local.image
   execution_role_arn = aws_iam_role.batch_execution_role.arn

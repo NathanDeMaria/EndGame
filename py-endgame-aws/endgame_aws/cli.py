@@ -81,6 +81,13 @@ from .basketball_parquet import get_processed_basketball_plays_store, season_of
 from .basketball_transform import transform_day_to_table
 from .io import S3NotFoundException, read_seasons
 from .pbp_transform import transform_week_to_table
+from .scoreboards import (
+    events_in,
+    fetch_postseason_scoreboard,
+    get_scoreboard_store,
+    scoreboard_groups,
+    scoreboard_leagues,
+)
 
 _CONFIG = Config.init_from_file()
 
@@ -547,6 +554,43 @@ async def games(league: str, year: int, recent_hours: float | None = None) -> No
         year,
         _count_games(existing),
     )
+
+
+async def postseason_scoreboards(
+    league: str, year: int, last_year: int | None = None
+) -> None:
+    """
+    Store ESPN's postseason scoreboard for a season, whole, for every
+    division: scoreboards/{league}/{year}/post-{group}.json.gz. See
+    `scoreboards` for what it holds that a season pickle doesn't.
+
+    The daily chain runs it for the current season, after everything else:
+    the bowl slots are listed months ahead and filled in as the teams are
+    decided, so each run replaces the last. Its own step rather than part of
+    `games`, so an ESPN hiccup on a request nothing downstream waits for
+    can't hold up the season pull or the plays behind it.
+
+    --last_year=N stores every season from `year` to N, for backfilling: one
+    request per division per season.
+    """
+    if league not in scoreboard_leagues():
+        raise ValueError(
+            f"No postseason scoreboard for {league!r}; "
+            f"expected one of {list(scoreboard_leagues())}"
+        )
+    async with get_scoreboard_store() as store:
+        for season in range(year, (last_year or year) + 1):
+            for group in scoreboard_groups(league):
+                body = await fetch_postseason_scoreboard(league, season, group)
+                saved = await store.save(body, league, season, group)
+                logger.info(
+                    "%s %s %d %s postseason: %d events",
+                    "Stored" if saved else "Kept the stored",
+                    league,
+                    season,
+                    group,
+                    len(events_in(body)),
+                )
 
 
 async def backfill_week_zero(
@@ -1449,6 +1493,7 @@ def main():
         "games": games,
         "odds": odds,
         "plays": plays,
+        "postseason_scoreboards": postseason_scoreboards,
         "process_basketball_plays": process_basketball_plays,
         "process_football_plays": process_football_plays,
         "preview_unplayed": preview_unplayed,

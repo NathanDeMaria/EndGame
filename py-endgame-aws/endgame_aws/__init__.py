@@ -28,6 +28,11 @@ from .pbp_transform import (
     transform_game_to_table,
     transform_week_to_table,
 )
+from .scoreboards import (
+    ScoreboardStore,
+    game_notes,
+    get_scoreboard_store,
+)
 from .stores import (
     FootballPlaysStore,
     FootballPlaysWeek,
