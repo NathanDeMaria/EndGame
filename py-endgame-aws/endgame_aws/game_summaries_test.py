@@ -308,3 +308,56 @@ async def test_an_evening_run_stores_only_settled_summaries() -> None:
     assert kept == {"settled"}
     assert await run.store.stored_game_ids("mens", 2011) == {"settled"}
     assert run.rows() == [("settled", "p1", None)]
+
+
+async def test_an_evening_run_asks_only_for_the_games_whose_plays_landed() -> None:
+    finals = [
+        Game("H", 70, "A", 60, False, True, datetime(2026, 12, 13, tzinfo=UTC), g)
+        for g in ("landed", "plays-pending")
+    ]
+    season = SimpleNamespace(weeks=[SimpleNamespace(games=finals)])
+    settled = {"header": _header("70", "60"), **_summary_of(_row("landed", "p1"))}
+    async with _Run([], [("landed", settled)]) as run:
+        kept = await cli._pull_box_scores(
+            season,  # ty: ignore[invalid-argument-type]
+            NcaabbGender.mens,
+            2011,
+            refresh=False,
+            settled_only=True,
+            only={"landed"},
+        )
+    assert run.skipped == {"plays-pending"}
+    assert kept == {"landed"}
+
+
+async def test_an_evening_box_scores_run_waits_on_the_play_by_play() -> None:
+    finals = [
+        Game("H", 70, "A", 60, False, True, datetime(2026, 12, 13, tzinfo=UTC), g)
+        for g in ("ready", "plays-pending", "summary-pending")
+    ]
+    season = SimpleNamespace(weeks=[SimpleNamespace(games=finals)])
+    asked: dict[str, Any] = {}
+
+    async def pull_box_scores(*_args: Any, **kwargs: Any) -> set[str]:
+        asked["summaries"] = kwargs
+        # Stored: last night's game, and the one ready now.
+        return {"ready", "older"}
+
+    async def pull_possessions(*_args: Any, only: set[str]) -> None:
+        asked["possessions"] = only
+
+    with ExitStack() as stack:
+        for name, value in [
+            ("_load_season", AsyncMock(return_value=season)),
+            ("get_ncaabb_season", AsyncMock(return_value=season)),
+            ("save_to_s3", AsyncMock()),
+            ("_plays_landed", AsyncMock(return_value={"ready", "summary-pending"})),
+            ("_pull_box_scores", pull_box_scores),
+            ("_pull_possessions", pull_possessions),
+        ]:
+            stack.enter_context(patch.object(cli, name, value))
+        await cli.box_scores("mens", 2026, recent=True)
+
+    assert asked["summaries"]["only"] == {"ready", "summary-pending"}
+    assert asked["summaries"]["settled_only"] is True
+    assert asked["possessions"] == {"ready"}

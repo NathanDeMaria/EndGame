@@ -133,12 +133,19 @@ async def box_scores(gender_name: str, year: int, recent: bool = False):
     `year`. Possessions and box scores already stored are kept, and only
     new games pulled (see `_pull_box_scores`).
 
-    `recent` is the evening runs' call, an hour or less after games end.
-    Every game is stored once and never asked for again, so a game is only
-    taken once ESPN has settled it: its summary calls it final at the
-    scoreboard's score (`_summary_settled`). Its possessions wait for that
-    too. A game that isn't settled yet is left for the next run, and the
-    4:30am run takes whatever is there by then, as it always has.
+    `recent` is the evening runs' call, an hour or less after games end,
+    and runs after that hour's `plays --recent` and its processing. Every
+    game is stored once and never asked for again, so a game is only taken
+    once ESPN is done with it and its play-by-play is already in: the
+    stored play-by-play has landed in full (`_feed_finished`) and the
+    summary calls the game final at the scoreboard's score
+    (`_summary_settled`). Its possessions wait for both too. So a summary
+    is the last thing the evening stores of a game, and anything that
+    reads one -- cassandra's player ratings, which would otherwise fit a
+    game without its plays from the box score and keep its luck as first
+    found -- finds the processed plays beside it. A game that isn't ready
+    is left for the next run, and the 4:30am run takes whatever is there
+    by then, as it always has.
     """
     gender = NcaabbGender[gender_name]
     season_so_far = await _load_season(_CONFIG.bucket, _build_season_key(year, gender))
@@ -156,10 +163,11 @@ async def box_scores(gender_name: str, year: int, recent: bool = False):
         return
 
     if recent:
-        settled = await _pull_box_scores(
-            season, gender, year, refresh=False, settled_only=True
+        landed = await _plays_landed(gender, _finals(season), datetime.now(tz=UTC))
+        kept = await _pull_box_scores(
+            season, gender, year, refresh=False, settled_only=True, only=landed
         )
-        await _pull_possessions(season, gender, year, only=settled)
+        await _pull_possessions(season, gender, year, only=kept & landed)
     else:
         await _pull_possessions(season, gender, year)
         await _pull_box_scores(season, gender, year, refresh=False)
@@ -241,6 +249,46 @@ async def refresh_box_scores(gender_name: str, year: int):
     await _pull_box_scores(season, gender, year, refresh=True)
 
 
+def _finals(season: Season) -> dict[str, Game]:
+    """The season's finished games, by id."""
+    return {
+        game.game_id: game
+        for week in season.weeks
+        for game in week.games
+        if game.completed
+    }
+
+
+def _landed(
+    days: Iterable[Sequence[Mapping[str, Any]]], finals: Mapping[str, Game]
+) -> set[str]:
+    """The finished games among stored days of play-by-play whose feeds have
+    landed in full (`_feed_finished`)."""
+    return {
+        game["game_id"]
+        for day in days
+        for game in day
+        if (final := finals.get(game["game_id"])) is not None
+        and _feed_finished(game["plays"], final)
+    }
+
+
+async def _plays_landed(
+    gender: NcaabbGender, finals: Mapping[str, Game], now: datetime
+) -> set[str]:
+    """The finished games whose stored play-by-play has landed in full, on
+    the days an evening run reads (`_recent_play_days`). Older days are the
+    morning runs', which store every game whole or not."""
+    async with get_pbp_store() as store:
+        stored_dates = await store.stored_dates(gender)
+        days = [
+            await store.load(day, gender)
+            for day in _recent_play_days(now)
+            if day in stored_dates
+        ]
+    return _landed(days, finals)
+
+
 async def _pull_box_scores(
     season: Season,
     gender: NcaabbGender,
@@ -248,6 +296,7 @@ async def _pull_box_scores(
     *,
     refresh: bool,
     settled_only: bool = False,
+    only: Collection[str] | None = None,
 ) -> set[str]:
     """
     Store the summary of every finished game not stored yet, and add the
@@ -262,17 +311,9 @@ async def _pull_box_scores(
 
     With `settled_only`, a summary is stored only once ESPN has settled the
     game (`_summary_settled`); one that isn't is fetched again next run.
+    With `only`, no other game's summary is asked for.
     """
-    finals = (
-        {
-            game.game_id: game
-            for week in season.weeks
-            for game in week.games
-            if game.completed
-        }
-        if settled_only
-        else {}
-    )
+    finals = _finals(season) if settled_only or only is not None else {}
     async with get_game_summary_store() as summaries:
         stored = await summaries.stored_game_ids(gender.name, year)
         so_far = await _load_box_scores(_CONFIG.bucket, year, gender)
@@ -292,7 +333,8 @@ async def _pull_box_scores(
                 pulled.extend(_flatten(box_score))
         stored_now: set[str] = set()
         unsettled = 0
-        async for game_id, summary in get_season_summaries(season, gender, stored):
+        skip = stored if only is None else stored | (finals.keys() - set(only))
+        async for game_id, summary in get_season_summaries(season, gender, skip):
             final = finals.get(game_id)
             if settled_only and (final is None or not _summary_settled(summary, final)):
                 unsettled += 1

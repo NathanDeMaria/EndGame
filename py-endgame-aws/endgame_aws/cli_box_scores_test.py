@@ -3,7 +3,7 @@ from typing import Any
 
 from endgame.types import Game
 
-from .cli import _summary_settled
+from .cli import _landed, _summary_settled
 
 GAME = Game(
     home="Pitt",
@@ -70,3 +70,32 @@ def test_a_summary_whose_plays_stop_short_isnt_settled() -> None:
 
 def test_a_summary_missing_its_header_isnt_settled() -> None:
     assert not _summary_settled({"plays": []}, GAME)
+
+
+def _game(game_id: str) -> Game:
+    return GAME._replace(game_id=game_id)
+
+
+def _plays(*rows: tuple[str, int, int]) -> list[dict]:
+    return [
+        {"type": {"txt": txt}, "hmScr": home, "awScr": away} for txt, home, away in rows
+    ]
+
+
+def test_only_games_whose_stored_play_by_play_has_landed_are_ready() -> None:
+    finals = {g: _game(g) for g in ("whole", "short", "elsewhere")}
+    days = [
+        [
+            {"game_id": "whole", "plays": _plays(("End Game", 67, 70))},
+            {"game_id": "short", "plays": _plays(("Steal", 65, 70))},
+        ],
+        [
+            # A stored game the season doesn't call finished.
+            {"game_id": "unknown", "plays": _plays(("End Game", 67, 70))},
+        ],
+    ]
+    assert _landed(days, finals) == {"whole"}
+
+
+def test_a_game_whose_play_by_play_isnt_stored_isnt_ready() -> None:
+    assert _landed([], {"g": _game("g")}) == set()
