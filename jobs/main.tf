@@ -224,22 +224,28 @@ resource "aws_scheduler_schedule" "box_scores_early" {
 # The basketball pulls once more, hourly through the evening, so a game is in
 # s3 within the hour of its final rather than at 4:30 the next morning:
 # cassandra starts its player ratings off the last step (its
-# `cassandra-player-ratings-after-finals-*`), and its picks run off those, so
-# the next game's price is bought before it drifts toward ours overnight.
+# `cassandra-ratings-after-finals-*`), and its picks run off those, so the
+# next game's price is bought before it drifts toward ours overnight.
 #
-#   box_scores --recent  the season, then the summary and possessions of each
-#                        game ESPN has settled: final at the scoreboard's
-#                        score, its play-by-play through End Game
 #   plays --recent       today's and yesterday's finished games whose
 #                        play-by-play has landed (End Game at the final
 #                        score), added to the stored day
 #   process_basketball_plays  the days just written
+#   box_scores --recent  the season, then the summary and possessions of each
+#                        game whose stored play-by-play has landed and that
+#                        ESPN has settled: final at the scoreboard's score,
+#                        its summary's plays through End Game
 #
 # Every game is stored once and read again only by the morning runs, so the
 # evening runs take a game only when ESPN is done with it; one that isn't is
-# tried again next hour. The 4:30 runs still take everything, as before, and
-# `plays` there now reads yesterday again even when the evening stored it,
-# so a game the evening passed over is never lost.
+# tried again next hour. The summary comes last on purpose: cassandra fits a
+# game it has a summary for, from box-score possessions if its plays aren't
+# there, and keeps that game's luck as first found. Stored after the plays
+# and their processing, a summary always has them beside it, and the chain's
+# last job -- the box scores -- is the one cassandra starts off. The 4:30
+# runs still take everything, as before, and `plays` there now reads
+# yesterday again even when the evening stored it, so a game the evening
+# passed over is never lost.
 #
 # 1pm to 3am Central: women's finals run from about 1pm to past midnight, and
 # in 2025-26 and 2026-27 so far six games of ~16,000 ended after 1am. Each run
@@ -253,16 +259,16 @@ module "basketball_intraday" {
   chain_name = "endgame-basketball-intraday-${each.key}"
   steps = [
     {
-      name    = "intraday-box-scores-${each.key}"
-      command = ["box_scores", each.key, var.season_year, "--recent"]
-    },
-    {
       name    = "intraday-basketball-plays-${each.key}"
       command = ["plays", each.key, "--recent"]
     },
     {
       name    = "intraday-process-basketball-plays-${each.key}"
       command = ["process_basketball_plays", each.key, var.season_year]
+    },
+    {
+      name    = "intraday-box-scores-${each.key}"
+      command = ["box_scores", each.key, var.season_year, "--recent"]
     },
   ]
 
