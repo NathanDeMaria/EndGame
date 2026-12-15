@@ -75,6 +75,25 @@ variable "basketball_early_schedule" {
   default     = "cron(30 4 * 11,12,1,2,3,4 ? *)"
 }
 
+variable "basketball_intraday_schedule" {
+  description = <<-EOT
+    When the evening basketball chains run: on the hour from 1pm to 3am
+    Central, November through April, so a game is stored within the hour of
+    its final. The 4:30 runs (`basketball_early_schedule`) follow.
+  EOT
+  type        = string
+  default     = "cron(0 0-3,13-23 * 11,12,1,2,3,4 ? *)"
+}
+
+variable "basketball_intraday_schedule_enabled" {
+  description = <<-EOT
+    Whether the evening basketball chains run on their own. Off leaves them
+    deployed to start by hand, and basketball back on the morning runs alone.
+  EOT
+  type        = bool
+  default     = true
+}
+
 variable "football_intraday_schedule" {
   description = <<-EOT
     When the intraday football chains ran on the clock, before the finals
