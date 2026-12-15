@@ -2,10 +2,13 @@ import gzip
 import json
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import ExitStack, asynccontextmanager
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 from endgame.ncaabb import NcaabbGender
+from endgame.types import Game
 
 from . import cli
 from .cli import _merge_box_scores
@@ -261,3 +264,47 @@ async def test_a_summary_stored_but_not_in_the_file_is_read_back_not_fetched() -
         )
     assert run.skipped == {"g1", "g2"}
     assert run.rows() == [("g2", "p2", 20), ("g1", "p1", 10)]
+
+
+def _header(home: str, away: str, completed: bool = True) -> dict:
+    return {
+        "competitions": [
+            {
+                "status": {"type": {"completed": completed}},
+                "competitors": [
+                    {"homeAway": "home", "score": home},
+                    {"homeAway": "away", "score": away},
+                ],
+            }
+        ]
+    }
+
+
+async def test_an_evening_run_stores_only_settled_summaries() -> None:
+    finals = [
+        Game("H", 70, "A", 60, False, True, datetime(2026, 12, 13, tzinfo=UTC), g)
+        for g in ("settled", "behind", "live")
+    ]
+    season = SimpleNamespace(weeks=[SimpleNamespace(games=finals)])
+    now = [
+        (
+            "settled",
+            {"header": _header("70", "60"), **_summary_of(_row("settled", "p1"))},
+        ),
+        (
+            "behind",
+            {"header": _header("68", "60"), **_summary_of(_row("behind", "p2"))},
+        ),
+        ("live", {"header": _header("70", "60", completed=False)}),
+    ]
+    async with _Run([], now) as run:
+        kept = await cli._pull_box_scores(
+            season,  # ty: ignore[invalid-argument-type]
+            NcaabbGender.mens,
+            2011,
+            refresh=False,
+            settled_only=True,
+        )
+    assert kept == {"settled"}
+    assert await run.store.stored_game_ids("mens", 2011) == {"settled"}
+    assert run.rows() == [("settled", "p1", None)]

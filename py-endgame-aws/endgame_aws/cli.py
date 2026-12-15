@@ -7,6 +7,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Collection,
     Iterable,
     Mapping,
     Sequence,
@@ -33,11 +34,14 @@ from endgame.ncaabb.box_score.all import (
 from endgame.ncaabb.matchup import get_possessions, logger
 from endgame.ncaabb.ncaabb import (
     REGULAR_SEASON_START,
+    NcaabbGroup,
     Season,
+    get_ncaabb_games,
     get_ncaabb_season,
     get_ncaabb_spreads,
 )
 from endgame.ncaabb.ncaabb import SEASON_END as NCAABB_SEASON_END
+from endgame.ncaabb.plays import get_plays
 from endgame.ncaabb.possession_side import PossessionSide
 from endgame.ncaafb import FIRST_WEEK_ZERO_SEASON, get_ncaafb_odds
 from endgame.ncaafb import SEASON_END as NCAAFB_SEASON_END
@@ -123,11 +127,18 @@ async def _load_box_scores(
         return []
 
 
-async def box_scores(gender_name: str, year: int):
+async def box_scores(gender_name: str, year: int, recent: bool = False):
     """
     The season's games, possessions and box scores for `gender_name`'s
     `year`. Possessions and box scores already stored are kept, and only
     new games pulled (see `_pull_box_scores`).
+
+    `recent` is the evening runs' call, an hour or less after games end.
+    Every game is stored once and never asked for again, so a game is only
+    taken once ESPN has settled it: its summary calls it final at the
+    scoreboard's score (`_summary_settled`). Its possessions wait for that
+    too. A game that isn't settled yet is left for the next run, and the
+    4:30am run takes whatever is there by then, as it always has.
     """
     gender = NcaabbGender[gender_name]
     season_so_far = await _load_season(_CONFIG.bucket, _build_season_key(year, gender))
@@ -144,6 +155,26 @@ async def box_scores(gender_name: str, year: int):
         logger.warning("No completed games (yet) for %s %d", gender.name, year)
         return
 
+    if recent:
+        settled = await _pull_box_scores(
+            season, gender, year, refresh=False, settled_only=True
+        )
+        await _pull_possessions(season, gender, year, only=settled)
+    else:
+        await _pull_possessions(season, gender, year)
+        await _pull_box_scores(season, gender, year, refresh=False)
+
+
+async def _pull_possessions(
+    season: Season,
+    gender: NcaabbGender,
+    year: int,
+    only: Collection[str] | None = None,
+) -> None:
+    """
+    Add the possessions of every finished game not in the season's file yet
+    -- of those in `only`, if it's given.
+    """
     rows_so_far = await _load_possessions(_CONFIG.bucket, year, gender)
     rows: list[dict] = [r.to_dict() for r in rows_so_far]
     pulled_game_ids = {side.game_id for side in rows_so_far}
@@ -153,11 +184,15 @@ async def box_scores(gender_name: str, year: int):
         # Only finished games have possessions to count. A season that
         # carries games which haven't been played would otherwise spend a
         # request on each of them, every run, until they're played.
-        finished = [game for game in week.games if game.completed]
+        finished = [
+            game
+            for game in week.games
+            if game.completed and (only is None or game.game_id in only)
+        ]
         args = [
             (gender, game.game_id)
             for game in finished
-            if game.game_id not in pulled_game_ids and game.completed
+            if game.game_id not in pulled_game_ids
         ]
         if not args:
             logger.info(
@@ -174,9 +209,11 @@ async def box_scores(gender_name: str, year: int):
             if sides is None:
                 continue
             rows.extend(side.to_dict() for side in sides)
-    await save_csv_to_s3(rows, _CONFIG.bucket, _build_possession_key(year, gender))
-
-    await _pull_box_scores(season, gender, year, refresh=False)
+    # Only when something was added: an evening run with nothing settled yet
+    # has nothing to write, and early in a season nothing to write it over
+    # (`save_csv_to_s3` reads its columns off the first row).
+    if len(rows) > len(rows_so_far):
+        await save_csv_to_s3(rows, _CONFIG.bucket, _build_possession_key(year, gender))
 
 
 async def refresh_box_scores(gender_name: str, year: int):
@@ -205,18 +242,37 @@ async def refresh_box_scores(gender_name: str, year: int):
 
 
 async def _pull_box_scores(
-    season: Season, gender: NcaabbGender, year: int, *, refresh: bool
-) -> None:
+    season: Season,
+    gender: NcaabbGender,
+    year: int,
+    *,
+    refresh: bool,
+    settled_only: bool = False,
+) -> set[str]:
     """
     Store the summary of every finished game not stored yet, and add the
     box scores read out of them to the season's file -- with, if `refresh`,
-    the box score of every game whose summary was stored already.
+    the box score of every game whose summary was stored already. Returns
+    the games whose summaries are stored now.
 
     Each summary is stored whole (`GameSummaryStore`) before its box score
     is read, and a game whose summary is stored isn't pulled again: the
     summary, not the box score file, is the record of what's been fetched.
     The file is only ever added to or corrected (`_merge_box_scores`).
+
+    With `settled_only`, a summary is stored only once ESPN has settled the
+    game (`_summary_settled`); one that isn't is fetched again next run.
     """
+    finals = (
+        {
+            game.game_id: game
+            for week in season.weeks
+            for game in week.games
+            if game.completed
+        }
+        if settled_only
+        else {}
+    )
     async with get_game_summary_store() as summaries:
         stored = await summaries.stored_game_ids(gender.name, year)
         so_far = await _load_box_scores(_CONFIG.bucket, year, gender)
@@ -234,20 +290,72 @@ async def _pull_box_scores(
             box_score = parse_box_score(game_id, summary)
             if box_score is not None:
                 pulled.extend(_flatten(box_score))
-        stored_now = 0
+        stored_now: set[str] = set()
+        unsettled = 0
         async for game_id, summary in get_season_summaries(season, gender, stored):
+            final = finals.get(game_id)
+            if settled_only and (final is None or not _summary_settled(summary, final)):
+                unsettled += 1
+                continue
             await summaries.save(summary, gender.name, year, game_id)
-            stored_now += 1
+            stored_now.add(game_id)
             box_score = parse_box_score(game_id, summary)
             if box_score is not None:
                 pulled.extend(_flatten(box_score))
-        logger.info("Stored %d game summaries for %s %d", stored_now, gender.name, year)
+        logger.info(
+            "Stored %d game summaries for %s %d%s",
+            len(stored_now),
+            gender.name,
+            year,
+            f"; {unsettled} not settled yet" if settled_only else "",
+        )
+    kept = stored | stored_now
     box_score_rows = [row.to_dict() for row in _merge_box_scores(so_far, pulled)]
     if not box_score_rows:
         # Early seasons (ex: NCAAWBB 2011) don't have box scores
-        return
+        return kept
     await save_csv_to_s3(
         box_score_rows, _CONFIG.bucket, _build_box_score_key(year, gender)
+    )
+    return kept
+
+
+#: ESPN's play type that closes a game's play-by-play, in the summary's
+#: plays (`type.text`) and on the play-by-play page (`type.txt`).
+END_GAME = "End Game"
+
+
+def _summary_settled(summary: Mapping[str, Any], game: Game) -> bool:
+    """
+    Whether a game's summary is ESPN's final word on it: the header calls
+    the game final at the scoreboard's score, and the summary's own
+    play-by-play, if it has any, has reached its End Game play at that
+    score.
+
+    The scoreboard flips a game to final about a minute after the last play,
+    and what's behind it -- the summary, the box score, the plays -- can
+    trail. A summary read in that gap would be stored for good, since a
+    stored summary is never fetched again. A game ESPN has no play-by-play
+    for at all is settled on the header alone: there's nothing else coming
+    to wait for.
+    """
+    try:
+        competition = summary["header"]["competitions"][0]
+        completed = bool(competition["status"]["type"]["completed"])
+        scores = {
+            side["homeAway"]: int(side["score"]) for side in competition["competitors"]
+        }
+    except KeyError, IndexError, TypeError, ValueError:
+        return False
+    final = {"home": game.home_score, "away": game.away_score}
+    if not completed or scores != final:
+        return False
+    plays = summary.get("plays") or []
+    return not plays or any(
+        (play.get("type") or {}).get("text") == END_GAME
+        and play.get("homeScore") == game.home_score
+        and play.get("awayScore") == game.away_score
+        for play in plays
     )
 
 
@@ -924,44 +1032,187 @@ def _play_days_to_pull(
     today: date, stored: set[date], catch_up_days: int
 ) -> list[date]:
     """
-    The days a scheduled `plays` run should pull, oldest first: every day
-    from yesterday back `catch_up_days` that isn't stored yet.
+    The days a scheduled `plays` run should pull, oldest first: yesterday,
+    and every day before it back `catch_up_days` that isn't stored yet.
 
     Yesterday rather than today, because the run is in the morning and
-    today's games haven't been played. The look-back is what keeps one
+    today's games haven't been played. Yesterday whether or not it's
+    stored, because the evening runs (`recent`) store a day as its games
+    end and leave out any whose play-by-play hadn't landed: the morning's
+    read is what makes the day whole. The look-back is what keeps one
     failed run from being a day lost for good: a day is only stored once
     every one of its games was read (one failed page fails the day), so a
     missing day is exactly the one to try again.
     """
+    yesterday = today - timedelta(days=1)
     window = [today - timedelta(days=back) for back in range(catch_up_days, 0, -1)]
-    return [day for day in window if day not in stored]
+    return [day for day in window if day not in stored or day == yesterday]
 
 
-async def plays(league: str, day: str | None = None, catch_up_days: int = 7) -> None:
+def _recent_play_days(now: datetime) -> list[date]:
+    """
+    The days an evening run reads: today and yesterday, Central. After
+    midnight the night's last games, out west, are yesterday's.
+    """
+    today = now.astimezone(ZoneInfo("America/Chicago")).date()
+    return [today - timedelta(days=1), today]
+
+
+def _feed_finished(plays: Sequence[Mapping[str, Any]], game: Game) -> bool:
+    """
+    Whether a finished game's play-by-play has landed in full: it has ESPN's
+    End Game play, at the scoreboard's final score.
+
+    The scoreboard calls a game final before its play-by-play is done, so a
+    read right after can be short; football's feed was, on 2026-10-31. The
+    End Game play isn't always the last one -- a coach's challenge or an End
+    Period can follow it, and a challenge row can carry a stale score -- so
+    the test is that the play is there with the right score, not that it
+    comes last. A feed ESPN never finishes (one stopped at 0:05 of the
+    second half on 2026-12-13) never passes, and is left to the morning run.
+    """
+    return any(
+        (play.get("type") or {}).get("txt") == END_GAME
+        and play.get("hmScr") == game.home_score
+        and play.get("awScr") == game.away_score
+        for play in plays
+    )
+
+
+def _merge_day(
+    stored: Sequence[Mapping[str, Any]], pulled: Mapping[str, Sequence]
+) -> list[Mapping[str, Any]]:
+    """
+    A day's stored games with what was just pulled folded in, the way
+    football's `_merge_pulled` does it: a re-pulled game replaces its stored
+    copy unless the re-pull came back empty and the stored copy wasn't --
+    ESPN failing to serve the page, not the game losing its plays -- and new
+    games go on the end.
+    """
+    merged: list[Mapping[str, Any]] = []
+    for game in stored:
+        fresh = pulled.get(game["game_id"])
+        if fresh is None or (not fresh and game["plays"]):
+            merged.append(game)
+        else:
+            merged.append({"game_id": game["game_id"], "plays": fresh})
+    stored_ids = {game["game_id"] for game in stored}
+    merged += [
+        {"game_id": game_id, "plays": plays}
+        for game_id, plays in pulled.items()
+        if game_id not in stored_ids
+    ]
+    return merged
+
+
+async def _finished_games(day: date, gender: NcaabbGender) -> list[Game]:
+    """
+    The day's finished games, every group's, each once: a postseason game
+    is listed under D1 and under its tournament (as in `get_plays_for_day`).
+    """
+    seen: set[str] = set()
+    games: list[Game] = []
+    for group in NcaabbGroup:
+        for game in await get_ncaabb_games(day, gender, group):
+            if game.game_id not in seen:
+                seen.add(game.game_id)
+                games.append(game)
+    return games
+
+
+async def _plays_or_none(game_id: str, gender: NcaabbGender) -> list[dict] | None:
+    """A game's play-by-play, or None if ESPN won't serve it right now."""
+    # Anything at all: the page 404ing for a game that just ended, a page
+    # without its data script yet (which `get_plays` meets as a
+    # StopIteration, raised inside a coroutine as a RuntimeError), a timeout.
+    # One game ESPN won't serve shouldn't cost the evening run every other
+    # game: it waits for the next run, and the morning run, which takes a
+    # failure as a failed day, reads it again either way.
+    try:
+        return await get_plays(game_id, gender)
+    except Exception as error:
+        logger.warning("No play-by-play for %s yet: %r", game_id, error)
+        return None
+
+
+async def _pull_recent_day(
+    store: Any, day: date, gender: NcaabbGender, stored_dates: set[date]
+) -> None:
+    """
+    Add to `day`'s stored play-by-play every finished game whose feed has
+    landed (`_feed_finished`) and isn't stored whole already. Nothing stored
+    is dropped, and the day is written only if a game was added.
+    """
+    stored = list(await store.load(day, gender)) if day in stored_dates else []
+    by_id = {game["game_id"]: game["plays"] for game in stored}
+    finished = await _finished_games(day, gender)
+    missing = [g for g in finished if not _feed_finished(by_id.get(g.game_id, []), g)]
+    landed: dict[str, list[dict]] = {}
+    async for game, plays in apply_in_parallel(
+        _with_plays, [(game, gender) for game in missing]
+    ):
+        if plays is not None and _feed_finished(plays, game):
+            landed[game.game_id] = plays
+    logger.info(
+        "%s %s: %d finished, %d stored whole already, %d landed, %d still waiting",
+        gender.name,
+        day,
+        len(finished),
+        len(finished) - len(missing),
+        len(landed),
+        len(missing) - len(landed),
+    )
+    if landed:
+        await store.save(_merge_day(stored, landed), day, gender)
+
+
+async def _with_plays(
+    game: Game, gender: NcaabbGender
+) -> tuple[Game, list[dict] | None]:
+    return game, await _plays_or_none(game.game_id, gender)
+
+
+async def plays(
+    league: str,
+    day: str | None = None,
+    catch_up_days: int = 7,
+    recent: bool = False,
+) -> None:
     """
     NCAABB play-by-play, one object per league per day, at
     `plays/ncaabb/{league}/{day}.json`.
 
     With `day`, pulls that day and overwrites whatever is stored for it --
-    the backfill launcher's call. Without, it's the daily schedule's call:
-    every day in the last `catch_up_days` not stored yet (see
-    `_play_days_to_pull`).
+    the backfill launcher's call. With `recent`, it's the evening runs'
+    call: today's and yesterday's finished games whose play-by-play has
+    landed, added to what's stored (`_pull_recent_day`). Otherwise it's the
+    morning schedule's: yesterday, and every day in the last
+    `catch_up_days` not stored yet (see `_play_days_to_pull`), each merged
+    over what's stored (`_merge_day`).
     """
     gender = NcaabbGender[league]
     async with get_pbp_store() as store:
+        # A day given by hand overwrites, so it's merged over nothing.
+        stored_dates = set() if day is not None else await store.stored_dates(gender)
+        if recent:
+            for recent_day in _recent_play_days(datetime.now(tz=UTC)):
+                await _pull_recent_day(store, recent_day, gender, stored_dates)
+            return
         if day is not None:
             days = [_parse_date(day)]
         else:
             today = datetime.now(tz=ZoneInfo("America/Chicago")).date()
-            days = _play_days_to_pull(
-                today, await store.stored_dates(gender), catch_up_days
-            )
+            days = _play_days_to_pull(today, stored_dates, catch_up_days)
             if not days:
                 logger.info("Every day of the last %d is stored", catch_up_days)
         for parsed_date in days:
             all_plays = [
                 plays async for plays in get_plays_for_day(parsed_date, gender)
             ]
+            if parsed_date in stored_dates:
+                stored = await store.load(parsed_date, gender)
+                pulled = {game["game_id"]: game["plays"] for game in all_plays}
+                all_plays = _merge_day(stored, pulled)
             await store.save(all_plays, parsed_date, gender)
             logger.info(
                 "Saved pbp for %d games for %s on %s.",

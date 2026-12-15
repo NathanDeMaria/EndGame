@@ -221,6 +221,70 @@ resource "aws_scheduler_schedule" "box_scores_early" {
   }
 }
 
+# The basketball pulls once more, hourly through the evening, so a game is in
+# s3 within the hour of its final rather than at 4:30 the next morning:
+# cassandra starts its player ratings off the last step (its
+# `cassandra-player-ratings-after-finals-*`), and its picks run off those, so
+# the next game's price is bought before it drifts toward ours overnight.
+#
+#   box_scores --recent  the season, then the summary and possessions of each
+#                        game ESPN has settled: final at the scoreboard's
+#                        score, its play-by-play through End Game
+#   plays --recent       today's and yesterday's finished games whose
+#                        play-by-play has landed (End Game at the final
+#                        score), added to the stored day
+#   process_basketball_plays  the days just written
+#
+# Every game is stored once and read again only by the morning runs, so the
+# evening runs take a game only when ESPN is done with it; one that isn't is
+# tried again next hour. The 4:30 runs still take everything, as before, and
+# `plays` there now reads yesterday again even when the evening stored it,
+# so a game the evening passed over is never lost.
+#
+# 1pm to 3am Central: women's finals run from about 1pm to past midnight, and
+# in 2025-26 and 2026-27 so far six games of ~16,000 ended after 1am. Each run
+# is a few minutes; with nothing new to store it writes no plays. Its last
+# run is done well before 4:30, so it never overlaps the morning's
+# `box_scores`, which rewrites the same season files.
+module "basketball_intraday" {
+  source   = "./modules/chained_jobs"
+  for_each = toset(["mens", "womens"])
+
+  chain_name = "endgame-basketball-intraday-${each.key}"
+  steps = [
+    {
+      name    = "intraday-box-scores-${each.key}"
+      command = ["box_scores", each.key, var.season_year, "--recent"]
+    },
+    {
+      name    = "intraday-basketball-plays-${each.key}"
+      command = ["plays", each.key, "--recent"]
+    },
+    {
+      name    = "intraday-process-basketball-plays-${each.key}"
+      command = ["process_basketball_plays", each.key, var.season_year]
+    },
+  ]
+
+  image               = local.image
+  execution_role_arn  = aws_iam_role.batch_execution_role.arn
+  job_role_arn        = aws_iam_role.batch_job_role.arn
+  scheduler_role_arn  = aws_iam_role.scheduler_role.arn
+  job_queue_arn       = local.job_queue_arn
+  schedule_expression = var.basketball_intraday_schedule
+  schedule_timezone   = var.schedule_timezone
+  schedule_enabled    = var.basketball_intraday_schedule_enabled
+
+  # The same reason as the morning chain: `process_basketball_plays` reads
+  # through pyarrow's S3FileSystem.
+  environment_variables = [
+    {
+      name  = "AWS_REGION"
+      value = var.aws_region
+    },
+  ]
+}
+
 # The football chains. One per league, each three jobs deep.
 module "football" {
   source   = "./modules/chained_jobs"
