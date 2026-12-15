@@ -150,6 +150,7 @@ async def box_scores(gender_name: str, year: int, recent: bool = False):
     gender = NcaabbGender[gender_name]
     season_so_far = await _load_season(_CONFIG.bucket, _build_season_key(year, gender))
     season = await get_ncaabb_season(year, gender, season_so_far, include_unplayed=True)
+    season = await _recheck_unfinished(season, gender, datetime.now(tz=UTC))
     await save_to_s3([season], _CONFIG.bucket, _build_season_key(year, gender))
 
     # Results, not games. Now that the season carries its fixtures, a
@@ -171,6 +172,96 @@ async def box_scores(gender_name: str, year: int, recent: bool = False):
     else:
         await _pull_possessions(season, gender, year)
         await _pull_box_scores(season, gender, year, refresh=False)
+
+
+#: How far back `box_scores` looks for games that tipped but that the season
+#: doesn't have as final (`_recheck_unfinished`).
+RECHECK_DAYS = 7
+
+_EASTERN = ZoneInfo("America/New_York")
+
+
+def _days_to_recheck(
+    season: Season, now: datetime, days: int = RECHECK_DAYS
+) -> list[date]:
+    """
+    The ESPN days of the season's games that have tipped in the last `days`
+    but aren't final in it, oldest first. ESPN files a game under the
+    Eastern date it tips on: a 7pm Pacific tip is the next day in UTC.
+    """
+    return sorted(
+        {
+            game.date.astimezone(_EASTERN).date()
+            for week in season.weeks
+            for game in week.games
+            if not game.completed and now - timedelta(days=days) <= game.date <= now
+        }
+    )
+
+
+def _with_fresher(season: Season, fresh: Iterable[Game]) -> Season:
+    """
+    `season` with each of its games that's in `fresh` replaced by the fresh
+    copy where `supersedes` says so -- so a final replaces a live scoreline,
+    and never the other way. Games the season doesn't have aren't added.
+    """
+    by_id = {game.game_id: game for game in fresh}
+
+    def kept(game: Game) -> Game:
+        new = by_id.get(game.game_id)
+        return new if new is not None and supersedes(new, game) else game
+
+    return season._replace(
+        weeks=[
+            week._replace(games=[kept(game) for game in week.games])
+            for week in season.weeks
+        ]
+    )
+
+
+async def _recheck_unfinished(
+    season: Season, gender: NcaabbGender, now: datetime
+) -> Season:
+    """
+    Read again the days of games that have tipped but aren't final in the
+    season (`_days_to_recheck`), and keep what they say now.
+
+    `get_ncaabb_season` resumes from the day of the last game the season has
+    as final, by its kickoff in UTC. Once the evening runs (`recent`) store
+    a game that tipped after 6pm Central -- the next day in UTC -- the next
+    run resumes from that next day and never asks for the rest of the
+    evening's scoreboard again, so a game still in progress at the last read
+    stayed in progress for good: four men's games and a women's of
+    2026-12-14 did, with no summary or possessions to follow. A day ESPN
+    won't serve right now is left for the next run.
+    """
+    days = _days_to_recheck(season, now)
+    if not days:
+        return season
+    fresh: list[Game] = []
+    for day in days:
+        for group in NcaabbGroup:
+            try:
+                fresh += await get_ncaabb_games(
+                    day, gender, group, include_unplayed=True
+                )
+            except Exception as error:
+                logger.warning("Couldn't re-read %s %s: %r", day, group.name, error)
+    rechecked = _with_fresher(season, fresh)
+    before = {g.game_id for w in season.weeks for g in w.games if g.completed}
+    now_final = [
+        g.game_id
+        for w in rechecked.weeks
+        for g in w.games
+        if g.completed and g.game_id not in before
+    ]
+    logger.info(
+        "Re-read %s for unfinished games: %d final now %s",
+        ", ".join(str(day) for day in days),
+        len(now_final),
+        now_final,
+    )
+    return rechecked
 
 
 async def _pull_possessions(
