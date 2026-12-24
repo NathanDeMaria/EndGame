@@ -11,6 +11,7 @@ from ..constants import DEFAULT_LOOKAHEAD_DAYS, ESPN_SPORTS_API_BASE
 from ..date import clamp_to_window, date_range, get_end_year
 from ..espn_games import get_games, save_seasons
 from ..espn_odds import (
+    GAME_DAY_REACH,
     NoPricesFound,
     Odds,
     PartlyUnpriced,
@@ -316,6 +317,7 @@ async def _get_ncaabb_odds(
         start=start,
         end=end,
         chunk_days=ODDS_CHUNK_DAYS,
+        priced_reach=GAME_DAY_REACH,
     )
     async for odd in odds:
         yield odd

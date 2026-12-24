@@ -71,6 +71,15 @@ MIN_EVENTS_TO_EXPECT_A_PRICE = 10
 # written against.
 PRICED_REACH = timedelta(days=8)
 
+# The reach for a league whose books post on game day: the NHL and college
+# basketball. Of the 31 NHL `near` pulls saved from 2026-11-21 to 12-24,
+# read at 9:30am, 30 priced that night's games and nothing later, and ncaabb's found
+# at most 8 games on the next day. So a morning before a break lists a week
+# of games with no line on any of them, which failed both leagues' pulls the
+# week of Christmas 2026. A day still covers the night's slate, so a renamed
+# key fails the next morning with games on it.
+GAME_DAY_REACH = timedelta(days=1)
+
 
 def _now() -> datetime:
     """The moment `PRICED_REACH` is measured from. A function so tests can fix it."""

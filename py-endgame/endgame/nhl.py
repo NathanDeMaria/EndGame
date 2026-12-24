@@ -8,7 +8,7 @@ from datetime import date
 from .constants import ESPN_SPORTS_API_BASE
 from .daily import DailyLeague, get_league_odds, get_season, get_seasons
 from .daily import update as update_daily
-from .espn_odds import Odds
+from .espn_odds import GAME_DAY_REACH, Odds
 from .season_cache import SeasonCache
 from .types import Season
 
@@ -99,6 +99,7 @@ NHL = DailyLeague(
     # ~7 games a day at its busiest, so two months of odds still comes
     # back well inside one response.
     odds_chunk_days=60,
+    priced_reach=GAME_DAY_REACH,
 )
 
 
