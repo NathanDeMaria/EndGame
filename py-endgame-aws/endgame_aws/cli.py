@@ -1079,12 +1079,17 @@ async def _check_odds_coverage(
     def by_date(records: list) -> Counter:
         # ESPN's event date is an ISO instant (`2026-09-20T00:00Z`); bucket
         # on its UTC calendar day, the same on both sides.
-        return Counter(
-            str(r["date"])[:10]
+        #
+        # Games, not rows: the 2026-12-14 ncaafb pulls saved every bowl game
+        # a dozen times or more, so each good pull after them looked like a
+        # 26 -> 2 drop, was refused, and never got to replace them.
+        games = {
+            (str(r["date"])[:10], r["competition_id"])
             for r in records
             if datetime.fromisoformat(r["date"]) > as_of
             and within_priced_reach(r["date"], as_of)
-        )
+        }
+        return Counter(day for day, _ in games)
 
     was, now = by_date(before), by_date(league_odds)
     for day, had in sorted(was.items()):
