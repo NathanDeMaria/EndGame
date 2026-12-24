@@ -14,6 +14,8 @@ from .espn_odds import (
     OddsTruncated,
     get_odds_range,
 )
+from .ncaabb.ncaabb import get_ncaabb_spreads
+from .nhl import get_nhl_odds
 
 _URL = "https://example.test/scoreboard"
 
@@ -599,3 +601,38 @@ async def test_a_shorter_reach_still_raises_on_tomorrows_slate() -> None:
                 priced_reach=timedelta(days=2),
             )
         ]
+
+
+_CHRISTMAS_EVE = datetime(2026, 12, 24, 15, 30, tzinfo=UTC)
+
+
+def _slate(day: str) -> list[dict]:
+    return [
+        _event(f"{day}-{i}", day, priced=False)
+        for i in range(MIN_EVENTS_TO_EXPECT_A_PRICE)
+    ]
+
+
+@pytest.mark.parametrize("get_odds", [get_nhl_odds, get_ncaabb_spreads])
+async def test_a_break_in_a_game_day_leagues_schedule_is_not_a_failure(
+    get_odds,
+) -> None:
+    """
+    2026-12-23 and 24: no games for days, then full slates inside
+    `PRICED_REACH` that no book had posted, because these books post on game
+    day. Both leagues' `near` pulls failed on it.
+    """
+    fake = _FakeEspn({"20261228": _slate("2026-12-28")})
+    with _patch_espn(fake), _patch_now(_CHRISTMAS_EVE):
+        assert [o async for o in get_odds(date(2026, 12, 24), date(2027, 1, 7))] == []
+
+
+@pytest.mark.parametrize("get_odds", [get_nhl_odds, get_ncaabb_spreads])
+async def test_a_game_day_league_still_raises_on_an_unpriced_night(get_odds) -> None:
+    fake = _FakeEspn({"20261224": _slate("2026-12-24")})
+    with (
+        _patch_espn(fake),
+        _patch_now(_CHRISTMAS_EVE),
+        pytest.raises(NoPricesFound, match="within 1 days"),
+    ):
+        [o async for o in get_odds(date(2026, 12, 24), date(2027, 1, 7))]

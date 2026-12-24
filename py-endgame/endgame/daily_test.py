@@ -619,7 +619,7 @@ async def test_franchises_come_back_under_their_current_name(
 
 
 def _patch_get_odds(odds: list[dict], asked: list[tuple] | None = None):
-    async def fake_get_odds_range(url, parameters, *, start, end, chunk_days):
+    async def fake_get_odds_range(url, parameters, *, start, end, chunk_days, **_):
         if asked is not None:
             asked.append((start, end, chunk_days))
         for odd in odds:

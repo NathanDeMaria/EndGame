@@ -22,7 +22,7 @@ from .async_tools import apply_in_parallel
 from .constants import DEFAULT_LOOKAHEAD_DAYS
 from .date import date_range, is_between_dates
 from .espn_games import EventFilter, get_games, save_seasons
-from .espn_odds import DEFAULT_ODDS_CHUNK_DAYS, Odds, get_odds_range
+from .espn_odds import DEFAULT_ODDS_CHUNK_DAYS, PRICED_REACH, Odds, get_odds_range
 from .season_cache import SeasonCache
 from .types import Game, Season, SeasonStart, SeasonType, Week, supersedes
 from .web import RequestParameters
@@ -95,6 +95,9 @@ class DailyLeague:
     # NCAABB, which plays far more games a day than either league here, so
     # both raise it and spend fewer requests on a long horizon.
     odds_chunk_days: int = DEFAULT_ODDS_CHUNK_DAYS
+    # How far ahead this league's books post a line, for the guard on a pull
+    # that prices nothing -- see `espn_odds.get_odds_range`.
+    priced_reach: timedelta = PRICED_REACH
 
     def start_date(self, year: int) -> date:
         """
@@ -431,6 +434,7 @@ async def get_league_odds(
         start=start,
         end=end,
         chunk_days=league.odds_chunk_days,
+        priced_reach=league.priced_reach,
     ):
         yield odd
 
