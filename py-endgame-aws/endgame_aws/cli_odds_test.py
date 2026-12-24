@@ -111,6 +111,30 @@ async def test_a_small_date_is_not_evidence() -> None:
         await _check_odds_coverage(_BUCKET, "ncaafb", "near", _NEW_KEY, [], _AS_OF)
 
 
+async def test_a_snapshot_repeating_its_games_counts_each_once() -> None:
+    """
+    The 2026-12-14 ncaafb pulls: 2 games on a date saved 13 times each are 2
+    games, so a later pull with both of them hasn't lost any.
+    """
+    games = _records("2026-09-19", 2)
+    with _patch_s3([_OLD_KEY], games * 13):
+        await _check_odds_coverage(_BUCKET, "ncaafb", "near", _NEW_KEY, games, _AS_OF)
+
+
+async def test_a_pull_repeating_its_games_cannot_hide_a_drop() -> None:
+    """9 games saved 5 times each are still 9 of the 40 there were."""
+    with _patch_s3([_OLD_KEY], _records("2026-09-19", 40)):
+        with pytest.raises(OddsCoverageDropped, match="had 40 .* has 9"):
+            await _check_odds_coverage(
+                _BUCKET,
+                "ncaafb",
+                "near",
+                _NEW_KEY,
+                _records("2026-09-19", 9) * 5,
+                _AS_OF,
+            )
+
+
 async def test_the_first_pull_of_a_horizon_has_nothing_to_compare() -> None:
     with _patch_s3([], []):
         await _check_odds_coverage(_BUCKET, "ncaafb", "season", _NEW_KEY, [], _AS_OF)
