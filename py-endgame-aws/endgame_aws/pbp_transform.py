@@ -174,6 +174,8 @@ def iter_game_rows(
             play_number += 1
             start = play.get("start") or {}
             end = play.get("end") or {}
+            if home is not None:
+                end = _with_right_team(start, end, home)
             yield {
                 "league": league,
                 "season": season,
@@ -246,6 +248,33 @@ def fixed_axis_team(drives: Sequence[Mapping[str, Any]]) -> str | None:
     return home if votes[home] > 0 else None
 
 
+def _with_right_team(
+    start: Mapping[str, Any], end: Mapping[str, Any], home: str
+) -> Mapping[str, Any]:
+    """
+    An NFL play's end, with the ball back in the hands of the team that had it.
+
+    ESPN names the other team on the end of many plays that changed nothing:
+    42% of the downs that led to another in 2021, 5-11% in 2015-2020 and
+    almost none since. The spot is still right, so read for the team named it
+    comes out at the other end of the field.
+
+    Two things say the named team is wrong: the down went up by one, which a
+    change of possession never does, or `yardsToEndzone` is the distance the
+    team that snapped it had left. Neither holds for a real turnover or a punt.
+    """
+    offense, named = _get(start, "team", "id"), _get(end, "team", "id")
+    if offense is None or named is None or offense == named:
+        return end
+    down, end_down = _as_down(start.get("down")), _as_down(end.get("down"))
+    line, to_endzone = _as_int(end.get("yardLine")), _as_int(end.get("yardsToEndzone"))
+    left = None if line is None else 100 - line if _as_str(offense) == home else line
+    same_drive = down is not None and end_down == down + 1
+    if same_drive or (left not in (None, 50) and to_endzone == left):
+        return {**end, "team": start["team"]}
+    return end
+
+
 def normalize_yardline(
     side: Mapping[str, Any], *, is_start: bool = False, home: str | None = None
 ) -> int | None:
@@ -273,7 +302,7 @@ def normalize_yardline(
     - 97-98% since, when it is the home team's punts that are wrong, from the
       other end of the field.
 
-    The ends of plays go wrong as well, 39% of them in 2021. Each is a
+    The ends of plays go wrong as well (`_with_right_team`). Each is a
     confident wrong spot rather than a gap: a failed third down followed by a
     punt from the wrong 20 reads as a 60-yard gain.
 

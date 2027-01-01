@@ -440,3 +440,26 @@ def test_a_touchdown_still_ends_at_the_goal_line() -> None:
         (96, 100),
         (97, 100),
     ]
+
+
+def _ends(play: dict) -> tuple[str, int]:
+    table = transform_game_to_table([*NFL_GAME, _drive(play)], "g1", "nfl", 2021, 4)
+    row = table.to_pylist()[-1]
+    return row["end_offense_team_id"], row["end_yardline"]
+
+
+def test_an_end_naming_the_wrong_team_is_put_right() -> None:
+    """Home goes from its own 30 to its 34, and ESPN gives the away team the ball."""
+    second_down = _play(start=_spot("9", 30, 70), end=_spot("22", 34, 66, down=2))
+    assert _ends(second_down) == ("9", 34)
+    # `yardsToEndzone` wrong as well: the down alone says nobody lost the ball.
+    assert _ends({**second_down, "end": _spot("22", 34, 20, down=2)}) == ("9", 34)
+    first_down = _play(start=_spot("9", 30, 70), end=_spot("22", 45, 55, down=1))
+    assert _ends(first_down) == ("9", 45)
+
+
+def test_a_real_change_of_possession_keeps_its_team() -> None:
+    interception = _play(start=_spot("9", 30, 70), end=_spot("22", 40, 40, down=1))
+    assert _ends(interception) == ("22", 60)
+    punt = _play(start=_spot("22", 70, 70, down=4), end=_spot("9", 25, 75, down=1))
+    assert _ends(punt) == ("9", 25)
