@@ -3,6 +3,7 @@ import pytest
 
 from .pbp_transform import (
     PLAY_SCHEMA,
+    fixed_axis_team,
     normalize_yardline,
     parse_clock,
     parse_wallclock,
@@ -364,3 +365,78 @@ def test_the_first_play_of_a_game_has_nothing_to_carry() -> None:
         [_drive(stub)], "g1", "ncaafb", 2026, 4
     ).to_pylist()
     assert row["yardline"] is None
+
+
+def _spot(team: str, line: int, to_endzone: int, down: int = 1) -> dict:
+    return {
+        "down": down,
+        "distance": 10,
+        "yardLine": line,
+        "yardsToEndzone": to_endzone,
+        "team": {"id": team},
+    }
+
+
+# Spots as ESPN sends them for an NFL game where 9 is home. The first two are
+# right; the third is a 2022 incompletion (401435640) whose start says 65 yards
+# to go from the offense's 73, and the last a 2025 home punt (401772633) from
+# the 47, mirrored.
+HOME_SNAP = _play(start=_spot("9", 26, 74), end=_spot("9", 61, 39))
+AWAY_SNAP = _play(start=_spot("22", 70, 70), end=_spot("22", 64, 64))
+INCOMPLETION = _play(start=_spot("9", 73, 65), end=_spot("9", 73, 27, down=2))
+HOME_PUNT = _play(start=_spot("9", 47, 47, down=4), end=_spot("22", 92, 92))
+NFL_GAME = [_drive(HOME_SNAP, INCOMPLETION, HOME_PUNT), _drive(AWAY_SNAP, AWAY_SNAP)]
+
+
+def _yardlines(drives: list[dict], league: str) -> list[tuple[int, int]]:
+    rows = transform_game_to_table(drives, "g1", league, 2025, 4).to_pylist()
+    return [(row["yardline"], row["end_yardline"]) for row in rows]
+
+
+def test_the_fixed_axis_is_found_from_the_plays() -> None:
+    assert fixed_axis_team(NFL_GAME) == "9"
+    # Only the away team has had the ball: nobody to count up for yet.
+    assert fixed_axis_team([_drive(AWAY_SNAP)]) is None
+    # 2002-2004 zero `yardsToEndzone` on every play.
+    assert fixed_axis_team([_drive(_play(start=_spot("9", 26, 0), end={}))]) is None
+
+
+def test_an_nfl_spot_is_read_off_yard_line() -> None:
+    """
+    The 73, not the 35 its `yardsToEndzone` claims, and the punt from the
+    home team's 47 rather than the other one.
+    """
+    assert _yardlines(NFL_GAME, "nfl") == [
+        (26, 61),
+        (73, 73),
+        (47, 8),
+        (30, 36),
+        (30, 36),
+    ]
+
+
+def test_a_college_spot_is_still_read_off_yards_to_endzone() -> None:
+    """College's `yardLine` is on no fixed axis, and its `yardsToEndzone` is right."""
+    snap = _play(start=_spot("9", 30, 70), end=_spot("9", 35, 65))
+    other = _play(start=_spot("22", 40, 60), end=_spot("22", 45, 55))
+    assert _yardlines([_drive(snap, other)], "ncaafb") == [(30, 35), (40, 45)]
+
+
+def test_an_nfl_row_that_is_no_snap_still_has_no_yardline() -> None:
+    """A timeout's start is blank in `yardsToEndzone` though `yardLine` has the spot."""
+    timeout = _play(start=_spot("9", 34, 0, down=4), end=_spot("9", 34, 66, down=4))
+    assert _yardlines([*NFL_GAME, _drive(timeout)], "nfl")[-1] == (None, 34)
+
+
+def test_a_kickoff_with_a_blank_yard_line_keeps_its_spot() -> None:
+    kickoff = _play(start=_spot("9", 0, 65, down=0), end=_spot("22", 76, 76))
+    assert _yardlines([*NFL_GAME, _drive(kickoff)], "nfl")[-1] == (35, 24)
+
+
+def test_a_touchdown_still_ends_at_the_goal_line() -> None:
+    home = _play(start=_spot("9", 96, 4), end=_spot("9", 100, 15))
+    away = _play(start=_spot("22", 3, 3), end=_spot("22", 0, 0))
+    assert _yardlines([*NFL_GAME, _drive(home, away)], "nfl")[-2:] == [
+        (96, 100),
+        (97, 100),
+    ]
