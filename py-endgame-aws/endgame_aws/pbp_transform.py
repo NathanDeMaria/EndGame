@@ -16,16 +16,19 @@ written to parquet anyway. Callers who want a DataFrame call `.to_pandas()`
 on the result.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime
 from logging import getLogger
 from typing import Any
 
 import pyarrow as pa
 
+from .play_order import hold_scores, in_played_order, with_ends_met
+
 logger = getLogger(__name__)
 
 NFL = "nfl"
+NCAAFB = "ncaafb"
 
 PLAY_SCHEMA = pa.schema(
     [
@@ -39,9 +42,10 @@ PLAY_SCHEMA = pa.schema(
         pa.field("game_id", pa.string(), nullable=False),
         pa.field("play_id", pa.string(), nullable=False),
         pa.field("drive_id", pa.string()),
-        # 1-based position in the game, from the order ESPN sends. Drives come
-        # back chronological in both leagues; `sequence_number` sorts the same
-        # way but is ESPN's own numbering, with gaps.
+        # 1-based position in the game, from the order ESPN sends, which is
+        # chronological but for college plays out of place in their drive:
+        # those are put back (`play_order`). `sequence_number` is ESPN's own
+        # numbering, with gaps, and keeps the order it sent.
         pa.field("drive_number", pa.int16(), nullable=False),
         pa.field("play_number", pa.int16(), nullable=False),
         pa.field("sequence_number", pa.int64()),
@@ -145,13 +149,27 @@ def iter_game_rows(
     league: str,
     season: int,
     week: int,
-):
+) -> Iterator[dict[str, Any]]:
     """
     One dict per play, keyed by `PLAY_SCHEMA`'s field names.
 
     Separate from the table build so a caller assembling a whole week pays
     one Arrow conversion instead of one per game.
     """
+    rows = _game_rows(drives, game_id, league, season, week)
+    if league == NCAAFB:
+        rows = list(rows)
+        hold_scores(rows)
+    yield from rows
+
+
+def _game_rows(
+    drives: Sequence[Mapping[str, Any]],
+    game_id: str,
+    league: str,
+    season: int,
+    week: int,
+) -> Iterator[dict[str, Any]]:
     play_number = 0
     # Which team `yardLine` counts up for, where it can be read at all. Only
     # the NFL's is on a fixed axis; see `normalize_yardline`.
@@ -170,7 +188,10 @@ def iter_game_rows(
             "drive_plays": _as_int(drive.get("offensivePlays")),
             "drive_is_score": _as_bool(drive.get("isScore")),
         }
-        for play in drive.get("plays") or []:
+        plays = drive.get("plays") or []
+        if league == NCAAFB:
+            plays = with_ends_met(in_played_order(plays))
+        for play in plays:
             play_number += 1
             start = play.get("start") or {}
             end = play.get("end") or {}
