@@ -25,6 +25,7 @@ import pyarrow as pa
 
 logger = getLogger(__name__)
 
+NFL = "nfl"
 
 PLAY_SCHEMA = pa.schema(
     [
@@ -152,6 +153,9 @@ def iter_game_rows(
     one Arrow conversion instead of one per game.
     """
     play_number = 0
+    # Which team `yardLine` counts up for, where it can be read at all. Only
+    # the NFL's is on a fixed axis; see `normalize_yardline`.
+    home = fixed_axis_team(drives) if league == NFL else None
     # The previous play's end, across drives: a start ESPN left blank is
     # filled from it when the two describe the same spot. See
     # `fill_start_yardline`.
@@ -188,11 +192,11 @@ def iter_game_rows(
                 "defense_team_id": _defense_team_id(play),
                 "down": _as_down(start.get("down")),
                 "distance": _as_int(start.get("distance")),
-                "yardline": fill_start_yardline(start, previous_end),
+                "yardline": fill_start_yardline(start, previous_end, home),
                 "end_offense_team_id": _as_str(_get(end, "team", "id")),
                 "end_down": _as_down(end.get("down")),
                 "end_distance": _as_int(end.get("distance")),
-                "end_yardline": normalize_yardline(end),
+                "end_yardline": normalize_yardline(end, home=home),
                 "play_type_id": _as_str(_get(play, "type", "id")),
                 "play_type": _as_str(_get(play, "type", "text")),
                 "text": _as_str(play.get("text")),
@@ -207,19 +211,71 @@ def iter_game_rows(
             previous_end = end
 
 
+def fixed_axis_team(drives: Sequence[Mapping[str, Any]]) -> str | None:
+    """
+    The team an NFL game's `yardLine` counts up for: the home team, whose own
+    goal line is 0.
+
+    The drives don't say who is home, but the two spellings of a spot do.
+    `yardsToEndzone` is `100 - yardLine` for the home team's side of a play and
+    `yardLine` itself for the away team's, and though ESPN gets
+    `yardsToEndzone` wrong often enough to need this, it is right on most of
+    every game's plays. So each side of each play votes, and the majority is
+    the home team in all 134 games sampled across 2006-2026.
+
+    None when there's nothing to go on -- 2002-2004, where `yardsToEndzone`
+    is always 0, or a game only the away team has had the ball in.
+    """
+    votes: dict[str, int] = {}
+    for drive in drives:
+        for play in drive.get("plays") or []:
+            for side in (play.get("start"), play.get("end")):
+                team = _as_str(_get(side, "team", "id"))
+                line = _as_int(_get(side, "yardLine"))
+                to_endzone = _as_int(_get(side, "yardsToEndzone"))
+                # Midfield reads the same from both ends.
+                if team is None or line is None or not to_endzone or line == 50:
+                    continue
+                if line + to_endzone == 100:
+                    votes[team] = votes.get(team, 0) + 1
+                elif line == to_endzone:
+                    votes[team] = votes.get(team, 0) - 1
+    if not votes:
+        return None
+    home = max(votes, key=lambda team: votes[team])
+    return home if votes[home] > 0 else None
+
+
 def normalize_yardline(
-    side: Mapping[str, Any], *, is_start: bool = False
+    side: Mapping[str, Any], *, is_start: bool = False, home: str | None = None
 ) -> int | None:
     """
     A play's field position on one absolute scale: 1 is the offense's own
     1-yard line, 99 is the defense's.
 
-    ESPN's own `yardLine` can't be used for this. The NFL sends it on a fixed
-    field axis -- a snap at SEA 35 with Seattle on offense is 65 -- while
-    college sends it already relative to whoever has the ball, so the same
-    number means different things in the two leagues this pulls. Only
-    `yardsToEndzone` is possession-relative in both, and this scale is its
-    complement.
+    ESPN spells a spot two ways. `yardsToEndzone` is possession-relative in
+    both leagues, and this scale is its complement. `yardLine` means a
+    different thing in each: the NFL sends it on a fixed field axis -- a snap
+    at SEA 35 with Seattle on offense is 65 in Seattle, 35 away -- while
+    college sends it relative to whoever has the ball.
+
+    `home` is the team the fixed axis counts up for (`fixed_axis_team`), and
+    naming it reads the spot off `yardLine`. The NFL has to be read that way,
+    because its `yardsToEndzone` is wrong too often to use. Against nflverse's
+    yardline for the same snap, over six games or more of every season from
+    2006, `yardLine` agrees on 99.7% or better of every season's and
+    `yardsToEndzone` on:
+
+    - 95-99% through 2020, missing mostly on incompletions, whose start is
+      some other spot, often the 35;
+    - 85-87% in 2021-2023 and until week 10 of 2024, when that is 77-90% of
+      incompletions;
+    - 97-98% since, when it is the home team's punts that are wrong, from the
+      other end of the field.
+
+    The ends of plays go wrong as well, 39% of them in 2021. Each is a
+    confident wrong spot rather than a gap: a failed third down followed by a
+    punt from the wrong 20 reads as a 60-yard gain.
 
     None when the play has no possession team. The two or three
     administrative plays in a game (END QUARTER, END GAME) carry
@@ -255,8 +311,16 @@ def normalize_yardline(
         # would otherwise make every yardline in those seasons a confident
         # 100. And in every era the non-snap rows -- official timeouts, the
         # two-minute warning, declined penalties -- carry it too: 360 of the
-        # 2,548 plays in an NFL week, none of them a snap.
+        # 2,548 plays in an NFL week, none of them a snap. They stay None
+        # when `yardLine` could place them, so that they go on not being
+        # snaps to a reader that asks for a yardline.
         return None
+    line = _as_int(side.get("yardLine"))
+    # A start on the goal line is the field left blank, as above -- a handful
+    # of kickoff returns -- and says less than `yardsToEndzone` does.
+    usable = range(1, 100) if is_start else range(0, 101)
+    if home is not None and line is not None and line in usable:
+        return line if _as_str(_get(side, "team", "id")) == home else 100 - line
     yardline = 100 - to_endzone
     if not 0 <= yardline <= 100:
         logger.warning(
@@ -269,7 +333,9 @@ def normalize_yardline(
 
 
 def fill_start_yardline(
-    start: Mapping[str, Any], previous_end: Mapping[str, Any]
+    start: Mapping[str, Any],
+    previous_end: Mapping[str, Any],
+    home: str | None = None,
 ) -> int | None:
     """
     A play's start yardline, taken from the previous play's end when ESPN
@@ -302,7 +368,7 @@ def fill_start_yardline(
     number rather than an honest gap. An end at 100 is the goal line a
     score reached, not a spot anything is snapped from, and stays out too.
     """
-    yardline = normalize_yardline(start, is_start=True)
+    yardline = normalize_yardline(start, is_start=True, home=home)
     if yardline is not None:
         return yardline
     team = _get(start, "team", "id")
@@ -312,7 +378,7 @@ def fill_start_yardline(
         return None
     if _as_int(start.get("distance")) != _as_int(previous_end.get("distance")):
         return None
-    carried = normalize_yardline(previous_end)
+    carried = normalize_yardline(previous_end, home=home)
     if carried is None or carried >= 100:
         return None
     return carried
